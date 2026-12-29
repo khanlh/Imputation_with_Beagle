@@ -1,90 +1,133 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Impute low-coverage samples from a high-coverage reference panel with Beagle 5.
+set -euo pipefail
 
-set -euo pipefail  # Exit if any command fails, if any variable is unset, or in pipeline failure
+usage() {
+    cat <<'USAGE'
+Usage: beagle.sh --ref genome.fa --panel highcov.vcf.gz --lowcov-dir DIR --beagle-jar beagle.jar [options]
 
-# ===== INPUT =====
-REF="/data/for_others/genome_index/genome.fa"  # Reference genome FASTA
-HIGHCOV="/data/KhanLe_Data/workshop_lobi/ws3/bam_wo_trim/bcftools/vcf_output/merged.vcf.gz"  # High-coverage multi-sample VCF
-LOWCOV_LIST="/data/KhanLe_Data/vannamei/lowpass/0.5X/vcf/*.vcf.gz"  # List of low-coverage sample VCF files
+Required:
+  --ref FILE         Reference genome FASTA
+  --panel FILE       High-coverage multi-sample VCF (reference panel)
+  --lowcov-dir DIR   Directory of low-coverage *.vcf.gz files
+  --beagle-jar FILE  Beagle 5 jar
 
-# ===== STEP 1: Normalize high-coverage reference panel =====
-echo "[Step 1] Normalizing high-coverage panel..."
+Options:
+  --out DIR          Output directory (default: beagle_out)
+  --map FILE         PLINK-format genetic map (recommended if one exists)
+  --threads N        Threads (default: 4)
+  --mem GB           Java memory in GB (default: 8)
+  --min-maf X        Minimum MAF in the panel (default: 0.01)
+  --max-missing X    Maximum missing rate per site in the panel (default: 0.05)
+  --no-eval          Keep samples that are also in the low-coverage set in the
+                     panel, and skip the accuracy evaluation
+USAGE
+}
+die() { echo "ERROR: $*" >&2; exit 1; }
 
-source /data/conda_envs/bcftools/envs/bin/activate
-export BCFTOOLS_PLUGINS=/data/conda_envs/bcftools/envs/libexec/bcftools
+REF="" PANEL="" LOWCOV_DIR="" JAR="" MAP=""
+OUT="beagle_out" THREADS=4 MEM=8 MIN_MAF=0.01 MAX_MISSING=0.05 EVAL=1
 
-mkdir -p /data/KhanLe_Data/vannamei/lowpass/beagle
-
-# Normalize and filter SNPs
-bcftools norm -f "$REF" -m both "$HIGHCOV" -Oz -o beagle/1.highcov.norm.vcf.gz
-bcftools view -v snps -m2 -M2 beagle/1.highcov.norm.vcf.gz -Oz -o beagle/2.highcov.snps.vcf.gz
-
-# Add MAF and missing rate tags, then filter
-bcftools +fill-tags beagle/2.highcov.snps.vcf.gz -- -t MAF,F_MISSING | \
-    bcftools view -i 'MAF>0.01 && F_MISSING<0.05' -Oz -o beagle/3.highcov.snps.qc.vcf.gz
-
-# Index the filtered VCF
-bcftools index beagle/3.highcov.snps.qc.vcf.gz
-
-# Remove missing genotypes
-bcftools view -g ^miss beagle/3.highcov.snps.qc.vcf.gz -Oz -o beagle/3.highcov.nomiss.vcf.gz
-
-# Convert unphased genotypes to phased format
-bcftools view beagle/3.highcov.nomiss.vcf.gz | \
-    sed 's/0\/0/0|0/g; s/0\/1/0|1/g; s/1\/0/1|0/g; s/1\/1/1|1/g' | \
-    bgzip -c > beagle/3.highcov.phased.vcf.gz
-
-# Index the phased VCF
-tabix -p vcf beagle/3.highcov.phased.vcf.gz
-
-# ===== STEP 2: Normalize each low-coverage sample =====
-echo "[Step 2] Normalizing low-coverage samples..."
-
-for f in $LOWCOV_LIST; do
-    base=$(basename "$f" .vcf.gz)
-    echo "  - Processing sample: $base"
-
-    bcftools norm -f "$REF" -m both "$f" -Oz -o beagle/4.${base}.norm.vcf.gz
-    bcftools view -v snps -m2 -M2 beagle/4.${base}.norm.vcf.gz -Oz -o beagle/5.${base}.snps.vcf.gz
-    bcftools index beagle/5.${base}.snps.vcf.gz
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --no-eval) EVAL=0; shift; continue ;;
+    esac
+    [[ $# -ge 2 ]] || die "Missing value for $1"
+    case "$1" in
+        --ref) REF=$2 ;;
+        --panel) PANEL=$2 ;;
+        --lowcov-dir) LOWCOV_DIR=$2 ;;
+        --beagle-jar) JAR=$2 ;;
+        --out) OUT=$2 ;;
+        --map) MAP=$2 ;;
+        --threads) THREADS=$2 ;;
+        --mem) MEM=$2 ;;
+        --min-maf) MIN_MAF=$2 ;;
+        --max-missing) MAX_MISSING=$2 ;;
+        *) usage >&2; die "Unknown option: $1" ;;
+    esac
+    shift 2
 done
 
-# Merge all normalized low-coverage SNP VCFs
-echo "[Step 2b] Merging low-coverage samples..."
-bcftools merge beagle/5.*.snps.vcf.gz -Oz -o beagle/6.lowcov.merged.snps.vcf.gz
-bcftools index beagle/6.lowcov.merged.snps.vcf.gz
+[[ -n "$REF" && -n "$PANEL" && -n "$LOWCOV_DIR" && -n "$JAR" ]] || { usage >&2; die "Missing required option"; }
+for f in "$REF" "$PANEL" "$JAR"; do [[ -f "$f" ]] || die "File not found: $f"; done
+[[ -z "$MAP" || -f "$MAP" ]] || die "File not found: $MAP"
+for t in bcftools java; do command -v "$t" >/dev/null || die "$t is not on PATH"; done
+
+shopt -s nullglob
+LOWCOV=("$LOWCOV_DIR"/*.vcf.gz)
+[[ ${#LOWCOV[@]} -gt 0 ]] || die "No *.vcf.gz files in $LOWCOV_DIR"
+mkdir -p "$OUT/lowcov"
+
+run_beagle() {
+    if [[ -n "$MAP" ]]; then set -- "$@" "map=$MAP"; fi
+    java "-Xmx${MEM}g" -jar "$JAR" "nthreads=$THREADS" "$@"
+}
+
+# ===== STEP 1: Low-coverage samples =====
+echo "[1/4] Preparing low-coverage samples"
+NORM=()
+for f in "${LOWCOV[@]}"; do
+    o="$OUT/lowcov/$(basename "$f" .vcf.gz).bcf"
+    bcftools norm -f "$REF" -c e -Ou "$f" | bcftools view -v snps -Ob -o "$o"
+    bcftools index -f "$o"
+    NORM+=("$o")
+done
+if [[ ${#NORM[@]} -eq 1 ]]; then
+    bcftools view -m2 -M2 -v snps -Oz -o "$OUT/target.vcf.gz" "${NORM[0]}"
+else
+    # Filter to biallelic after merging: samples can carry different ALT alleles.
+    bcftools merge -Ou "${NORM[@]}" | bcftools view -m2 -M2 -v snps -Oz -o "$OUT/target.vcf.gz"
+fi
+bcftools index -f -t "$OUT/target.vcf.gz"
+
+# ===== STEP 2: Reference panel =====
+echo "[2/4] Filtering and phasing the reference panel"
+bcftools query -l "$OUT/target.vcf.gz" | sort > "$OUT/target.samples"
+bcftools query -l "$PANEL" | sort > "$OUT/panel.samples"
+comm -12 "$OUT/target.samples" "$OUT/panel.samples" > "$OUT/eval.samples"
+
+# Samples used to measure accuracy must not be in the panel, or the result is inflated.
+if [[ $EVAL -eq 1 && -s "$OUT/eval.samples" ]]; then
+    comm -13 "$OUT/target.samples" "$OUT/panel.samples" > "$OUT/keep.samples"
+    [[ -s "$OUT/keep.samples" ]] || die "Every panel sample is also a target: nothing left for the panel (see --no-eval)"
+    echo "  Holding out $(wc -l < "$OUT/eval.samples" | tr -d ' ') sample(s) from the panel for evaluation"
+else
+    cp "$OUT/panel.samples" "$OUT/keep.samples"
+fi
+
+bcftools norm -f "$REF" -c e -Ou "$PANEL" |
+    bcftools view -m2 -M2 -v snps -Ou |
+    bcftools view -S "$OUT/keep.samples" -Ou |
+    bcftools +fill-tags -Ou -- -t AN,AC,MAF,F_MISSING |
+    bcftools view -i "MAF>=$MIN_MAF && F_MISSING<=$MAX_MISSING" -Oz -o "$OUT/panel.qc.vcf.gz"
+bcftools index -f -t "$OUT/panel.qc.vcf.gz"
+[[ "$(bcftools index -n "$OUT/panel.qc.vcf.gz")" -gt 0 ]] || die "No panel sites left after filtering"
+
+# Statistical phasing. Rewriting 0/1 as 0|1 is not phasing: it invents haplotypes.
+run_beagle "gt=$OUT/panel.qc.vcf.gz" "out=$OUT/panel.phased"
+bcftools index -f -t "$OUT/panel.phased.vcf.gz"
 
 # ===== STEP 3: Imputation =====
-echo "[Step 3] Running Beagle for imputation..."
+echo "[3/4] Imputing"
+# out= is a prefix: Beagle adds .vcf.gz itself.
+run_beagle "gt=$OUT/target.vcf.gz" "ref=$OUT/panel.phased.vcf.gz" "out=$OUT/imputed"
+bcftools index -f -t "$OUT/imputed.vcf.gz"
 
-java -Xmx32g -jar /usr/Beagle/beagle.01Mar24.d36.jar \
-    gt=beagle/6.lowcov.merged.snps.vcf.gz \
-    ref=beagle/3.highcov.phased.vcf.gz \
-    out=beagle/7.lowcov.imputed.vcf.gz \
-    nthreads=32
+# ===== STEP 4: Accuracy =====
+if [[ $EVAL -eq 1 && -s "$OUT/eval.samples" ]]; then
+    echo "[4/4] Evaluating held-out samples"
+    bcftools norm -f "$REF" -c e -Ou "$PANEL" |
+        bcftools view -m2 -M2 -v snps -Ou |
+        bcftools view -S "$OUT/eval.samples" -Oz -o "$OUT/truth.vcf.gz"
+    bcftools index -f -t "$OUT/truth.vcf.gz"
+    # GCsS = concordance per sample; GCsAF = by allele frequency.
+    bcftools stats -S "$OUT/eval.samples" "$OUT/truth.vcf.gz" "$OUT/imputed.vcf.gz" > "$OUT/accuracy.stats.txt"
+    grep -E '^(# )?GCsS' "$OUT/accuracy.stats.txt" > "$OUT/accuracy.per_sample.tsv" || die "No shared sites to evaluate"
+    cat "$OUT/accuracy.per_sample.tsv"
+else
+    echo "[4/4] Evaluation skipped (--no-eval, or no sample is in both sets)"
+fi
 
-# ===== STEP 4: Accuracy evaluation =====
-echo "[Step 4] Evaluating imputation accuracy..."
-
-for s in $(bcftools query -l beagle/7.lowcov.imputed.vcf.gz); do
-    echo "  -> Evaluating sample: $s"
-
-    # Extract ground truth SNPs from high-coverage VCF
-    bcftools view -s "$s" beagle/3.highcov.snps.qc.vcf.gz -Oz -o beagle/8.${s}.highcov.vcf.gz
-    bcftools index beagle/8.${s}.highcov.vcf.gz
-
-    # Extract imputed SNPs
-    bcftools view -s "$s" beagle/7.lowcov.imputed.vcf.gz -Oz -o beagle/9.${s}.imputed.vcf.gz
-    bcftools index beagle/9.${s}.imputed.vcf.gz
-
-    # Genotype concordance check
-    bcftools gtcheck -g beagle/8.${s}.highcov.vcf.gz beagle/9.${s}.imputed.vcf.gz \
-        > beagle/10.${s}.concordance.txt
-
-    # Dosage R² evaluation (requires gwas-compare plugin in vcftools)
-    vcftools --vcf beagle/9.${s}.imputed.vcf.gz \
-        --gwas-compare beagle/8.${s}.highcov.vcf.gz \
-        --out beagle/10.${s}.eval || true
-done
-
-echo "DONE!"
+echo "Done: $OUT/imputed.vcf.gz"
